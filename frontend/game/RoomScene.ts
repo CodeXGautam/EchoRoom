@@ -8,6 +8,15 @@ const SEND_INTERVAL_MS = 66; // ~15 Hz; server broadcasts at 10 Hz
 const REMOTE_SMOOTHING = 12; // higher = snappier remote doodles
 const ARRIVE_EPS = 4; // px; tap-to-move stops this close to the target
 
+function isTextFieldFocused(): boolean {
+  const el = document.activeElement;
+  return (
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLTextAreaElement ||
+    (el instanceof HTMLElement && el.isContentEditable)
+  );
+}
+
 export interface RoomSceneOptions {
   socket: RoomSocket;
   font: string;
@@ -97,6 +106,9 @@ export class RoomScene extends Phaser.Scene {
         me.setPosition(x, y);
         this.tapTarget = null;
       }),
+      s.on("say", ({ id, text }) => {
+        this.doodles.get(id)?.say(text);
+      }),
     );
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => this.unsubs.forEach((u) => u()));
@@ -127,9 +139,13 @@ export class RoomScene extends Phaser.Scene {
     const me = this.self();
     if (!me) return;
 
+    // Phaser reads key state off window, so with global capture disabled (for
+    // the chat box) WASD would still drive the doodle while you type. Ignore the
+    // keyboard whenever a text field is focused; tap-to-move still works.
     const k = this.keys;
-    let vx = (k.right.isDown || k.d.isDown ? 1 : 0) - (k.left.isDown || k.a.isDown ? 1 : 0);
-    let vy = (k.down.isDown || k.s.isDown ? 1 : 0) - (k.up.isDown || k.w.isDown ? 1 : 0);
+    const typing = isTextFieldFocused();
+    let vx = typing ? 0 : (k.right.isDown || k.d.isDown ? 1 : 0) - (k.left.isDown || k.a.isDown ? 1 : 0);
+    let vy = typing ? 0 : (k.down.isDown || k.s.isDown ? 1 : 0) - (k.up.isDown || k.w.isDown ? 1 : 0);
 
     if (vx !== 0 || vy !== 0) {
       this.tapTarget = null; // keyboard overrides tap-to-move
