@@ -3,7 +3,9 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { GameApi } from "@/components/GameCanvas";
+import { MAX_CHAT_LEN } from "@/lib/protocol";
 import type { SocketStatus } from "@/lib/roomSocket";
 import { useSession, useSessionHydrated } from "@/store/session";
 import { fredoka } from "../fonts";
@@ -19,6 +21,7 @@ export default function RoomPage() {
   const [status, setStatus] = useState<{ s: SocketStatus; detail?: string }>({ s: "connecting" });
   const [count, setCount] = useState(0);
   const [slow, setSlow] = useState(false);
+  const game = useRef<GameApi | null>(null);
 
   useEffect(() => {
     if (mounted && !name.trim()) router.replace("/");
@@ -45,6 +48,7 @@ export default function RoomPage() {
         font={font}
         onStatus={(s, detail) => setStatus({ s, detail })}
         onPlayerCount={setCount}
+        onReady={(api) => (game.current = api)}
       />
 
       <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between gap-2 p-3">
@@ -57,9 +61,10 @@ export default function RoomPage() {
         <StatusPill status={status.s} />
       </div>
 
-      <p className="pointer-events-none absolute inset-x-0 bottom-3 text-center text-sm text-ink/60">
-        WASD / arrow keys, or tap to walk · chat bubbles arrive in Phase 2
+      <p className="pointer-events-none absolute inset-x-0 bottom-16 text-center text-xs text-ink/50">
+        WASD / arrow keys, or tap to walk · press Enter to chat
       </p>
+      <ChatBar onSend={(t) => game.current?.sendChat(t)} disabled={status.s !== "open"} />
 
       {status.s === "connecting" && slow && (
         <Overlay>
@@ -87,6 +92,45 @@ export default function RoomPage() {
         </Overlay>
       )}
     </main>
+  );
+}
+
+function ChatBar({ onSend, disabled }: { onSend: (text: string) => void; disabled: boolean }) {
+  const [text, setText] = useState("");
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const t = text.trim();
+    if (!t) return;
+    onSend(t);
+    setText("");
+  };
+
+  return (
+    <form
+      onSubmit={submit}
+      className="pointer-events-auto absolute inset-x-0 bottom-3 mx-auto flex w-full max-w-md gap-2 px-3"
+    >
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") e.currentTarget.blur();
+        }}
+        maxLength={MAX_CHAT_LEN}
+        disabled={disabled}
+        placeholder={disabled ? "connecting…" : "Say something…"}
+        aria-label="Chat message"
+        className="sketch min-w-0 flex-1 rounded-full bg-paper px-4 py-2 outline-none disabled:opacity-60"
+      />
+      <button
+        type="submit"
+        disabled={disabled}
+        className="sketch rounded-full bg-paper px-4 py-2 font-semibold disabled:opacity-60"
+      >
+        Send
+      </button>
+    </form>
   );
 }
 
