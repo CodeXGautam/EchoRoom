@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,6 +66,10 @@ func client(id string) *Client {
 
 func moveFrame(x, y float64) []byte {
 	return encode("move", moveMsg{X: x, Y: y, Dir: "left", Moving: true})
+}
+
+func chatFrame(text string) []byte {
+	return encode("chat", chatMsg{Text: text})
 }
 
 func TestJoinSeesExistingPlayersAndOthersSeeJoin(t *testing.T) {
@@ -195,6 +200,89 @@ func TestSlowClientIsKickedNotBlocking(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("slow client was not kicked")
+	}
+}
+
+func TestChatIsSanitizedAndBroadcastToEveryone(t *testing.T) {
+	r, _ := testRoom(t)
+	ctx := context.Background()
+	a, b := client("alice"), client("bob")
+	_ = r.Join(ctx, a)
+	_ = r.Join(ctx, b)
+	next(t, a, "welcome")
+	next(t, b, "welcome")
+
+	r.Handle(ctx, a, chatFrame("  hello\n\tthere   world  "))
+
+	// Both the sender and the other player see the bubble, cleaned to one line.
+	for _, c := range []*Client{a, b} {
+		var s sayMsg
+		_ = json.Unmarshal(next(t, c, "say"), &s)
+		if s.ID != "alice" || s.Text != "hello there world" {
+			t.Fatalf("%s saw say %+v, want alice / \"hello there world\"", c.UserID, s)
+		}
+	}
+}
+
+func TestChatRateLimitedThenRefills(t *testing.T) {
+	r, clock := testRoom(t)
+	ctx := context.Background()
+	a := client("alice")
+	_ = r.Join(ctx, a)
+	var w welcomeMsg
+	_ = json.Unmarshal(next(t, a, "welcome"), &w)
+	start := w.Players[0]
+
+	// Burst the full bucket; every one gets through.
+	for i := 0; i < int(chatBurst); i++ {
+		r.Handle(ctx, a, chatFrame("burst"))
+		var s sayMsg
+		_ = json.Unmarshal(next(t, a, "say"), &s)
+		if s.Text != "burst" {
+			t.Fatalf("burst %d: text = %q", i, s.Text)
+		}
+	}
+
+	// Bucket is now empty. Advancing the clock *before* Handle means the room
+	// can only process "dropped" at or after +30ms (too little to refill a whole
+	// token), so it must be dropped. The move that follows it shares the single
+	// inbound queue, so reading its state frame proves "dropped" was processed —
+	// and nothing leaked, since a leaked bubble would be queued before the move.
+	clock.Advance(minMoveInterval + 10*time.Millisecond)
+	r.Handle(ctx, a, chatFrame("dropped"))
+	r.Handle(ctx, a, moveFrame(start.X+5, start.Y))
+	next(t, a, "state")
+
+	// A full second later a token has refilled, so this one gets through. If
+	// "dropped" had leaked we'd read it here instead of "ok".
+	clock.Advance(time.Second)
+	r.Handle(ctx, a, chatFrame("ok"))
+	var s sayMsg
+	_ = json.Unmarshal(next(t, a, "say"), &s)
+	if s.Text != "ok" {
+		t.Fatalf("after flood, got %q, want \"ok\" (\"dropped\" should have been dropped)", s.Text)
+	}
+}
+
+func TestSanitizeChat(t *testing.T) {
+	long := strings.Repeat("x", maxChatRunes+50)
+	cases := []struct {
+		in, want string
+		ok       bool
+	}{
+		{"hi", "hi", true},
+		{"  spaced  out  ", "spaced out", true},
+		{"line\nbreak", "line break", true},
+		{"", "", false},
+		{"   \t\n  ", "", false},
+		{"\x00\x01", "", false},
+		{long, strings.Repeat("x", maxChatRunes), true},
+	}
+	for _, c := range cases {
+		got, ok := sanitizeChat(c.in)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("sanitizeChat(%q) = (%q, %v), want (%q, %v)", c.in, got, ok, c.want, c.ok)
+		}
 	}
 }
 
