@@ -30,6 +30,13 @@ const (
 
 	// minMoveInterval drops moves arriving faster than ~50/s.
 	minMoveInterval = 20 * time.Millisecond
+
+	// Chat flood control is a per-player token bucket: up to chatBurst messages
+	// may be sent back-to-back, then one every 1/chatRate seconds. The generic
+	// per-connection ws limiter (tens/s, sized for movement) is far too loose to
+	// stop someone spamming bubbles.
+	chatRate  = 1.0 // sustained messages per second
+	chatBurst = 4.0 // messages that may burst before throttling
 )
 
 var DefaultWorld = World{W: 1280, H: 800}
@@ -45,6 +52,10 @@ type Player struct {
 	Moving bool    `json:"moving"`
 
 	lastMove time.Time
+
+	// Chat token bucket (see chatRate/chatBurst). Owned by Run.
+	chatTokens float64
+	lastChat   time.Time
 }
 
 // PlayerState is the small per-tick movement update.
@@ -58,7 +69,9 @@ type PlayerState struct {
 
 type inbound struct {
 	client *Client
+	kind   string // "move" | "chat"
 	move   moveMsg
+	chat   chatMsg
 }
 
 type Room struct {
@@ -129,13 +142,23 @@ func (r *Room) Handle(ctx context.Context, c *Client, frame []byte) {
 		if err := json.Unmarshal(env.D, &m); err != nil {
 			return
 		}
-		select {
-		case r.inbound <- inbound{client: c, move: m}:
-		case <-r.done:
-		case <-ctx.Done():
+		r.enqueue(ctx, inbound{client: c, kind: "move", move: m})
+	case "chat":
+		var m chatMsg
+		if err := json.Unmarshal(env.D, &m); err != nil {
+			return
 		}
+		r.enqueue(ctx, inbound{client: c, kind: "chat", chat: m})
 	default:
 		// Unknown types are ignored so newer clients don't break older servers.
+	}
+}
+
+func (r *Room) enqueue(ctx context.Context, in inbound) {
+	select {
+	case r.inbound <- in:
+	case <-r.done:
+	case <-ctx.Done():
 	}
 }
 
@@ -160,7 +183,12 @@ func (r *Room) Run(ctx context.Context) {
 		case c := <-r.leave:
 			r.removeClient(c)
 		case in := <-r.inbound:
-			r.applyMove(in)
+			switch in.kind {
+			case "move":
+				r.applyMove(in)
+			case "chat":
+				r.applyChat(in)
+			}
 		case <-ticker.C:
 			r.flush()
 		}
@@ -177,13 +205,15 @@ func (r *Room) addClient(c *Client) {
 
 	if !exists {
 		p = &Player{
-			ID:       c.UserID,
-			Name:     c.Profile.Name,
-			Avatar:   c.Profile.Avatar,
-			X:        round1(float64(r.world.W)/2 + (rand.Float64()-0.5)*200),
-			Y:        round1(float64(r.world.H)/2 + (rand.Float64()-0.5)*120),
-			Dir:      "right",
-			lastMove: r.now(),
+			ID:         c.UserID,
+			Name:       c.Profile.Name,
+			Avatar:     c.Profile.Avatar,
+			X:          round1(float64(r.world.W)/2 + (rand.Float64()-0.5)*200),
+			Y:          round1(float64(r.world.H)/2 + (rand.Float64()-0.5)*120),
+			Dir:        "right",
+			lastMove:   r.now(),
+			chatTokens: chatBurst,
+			lastChat:   r.now(),
 		}
 		r.players[c.UserID] = p
 		r.broadcast(encode("joined", p), c.UserID)
@@ -245,6 +275,31 @@ func (r *Room) applyMove(in inbound) {
 	}
 	p.lastMove = now
 	r.dirty[p.ID] = struct{}{}
+}
+
+// applyChat validates and rate-limits one chat line, then broadcasts it as a
+// bubble to everyone — including the sender, who has no local echo and so sees
+// their own bubble appear this way.
+func (r *Room) applyChat(in inbound) {
+	if r.clients[in.client.UserID] != in.client {
+		return // stale connection
+	}
+	text, ok := sanitizeChat(in.chat.Text)
+	if !ok {
+		return
+	}
+	p := r.players[in.client.UserID]
+
+	// Refill the bucket for the time since the last attempt, then spend a token.
+	now := r.now()
+	p.chatTokens = min(chatBurst, p.chatTokens+now.Sub(p.lastChat).Seconds()*chatRate)
+	p.lastChat = now
+	if p.chatTokens < 1 {
+		return // flooding: drop silently
+	}
+	p.chatTokens--
+
+	r.broadcast(encode("say", sayMsg{ID: p.ID, Text: text}), "")
 }
 
 // flush sends one batched update per tick instead of one frame per move.
