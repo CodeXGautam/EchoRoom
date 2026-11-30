@@ -29,11 +29,16 @@ export interface ServerMessages {
   left: { id: string };
   state: { players: PlayerState[] };
   correct: { x: number; y: number };
+  say: { id: string; text: string };
 }
 
 export interface ClientMessages {
   move: { x: number; y: number; dir: Dir; moving: boolean };
+  chat: { text: string };
 }
+
+// Must match backend room.maxChatRunes.
+export const MAX_CHAT_LEN = 200;
 
 // Application close codes (backend room.Close*).
 export const CLOSE_REPLACED = 4001;
