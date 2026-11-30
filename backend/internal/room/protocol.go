@@ -16,6 +16,7 @@ import (
 // Client → server:
 //
 //	move   {x, y, dir, moving}
+//	chat   {text}
 //
 // Server → client:
 //
@@ -24,6 +25,7 @@ import (
 //	left     {id}                                someone left
 //	state    {players[]PlayerState}             batched movement, every tick
 //	correct  {x, y}                              your last move was rejected; snap here
+//	say      {id, text}                          someone spoke; show a bubble
 
 type envelope struct {
 	T string          `json:"t"`
@@ -47,6 +49,15 @@ type moveMsg struct {
 	Y      float64 `json:"y"`
 	Dir    string  `json:"dir"`
 	Moving bool    `json:"moving"`
+}
+
+type chatMsg struct {
+	Text string `json:"text"`
+}
+
+type sayMsg struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
 }
 
 type World struct {
@@ -108,4 +119,44 @@ func (p Profile) Normalize() (Profile, error) {
 	}
 	p.Avatar.Color = strings.ToLower(p.Avatar.Color)
 	return p, nil
+}
+
+const maxChatRunes = 200
+
+// sanitizeChat cleans one chat line from an untrusted client. It replaces every
+// control character (newlines, tabs, etc.) and collapses every run of
+// whitespace into a single space, so a bubble is always one tidy printable
+// line, then caps the length by runes (not bytes, to never split a multibyte
+// character). It returns ok=false when nothing printable remains.
+func sanitizeChat(s string) (string, bool) {
+	if !utf8.ValidString(s) {
+		return "", false
+	}
+	var b strings.Builder
+	n := 0
+	pendingSpace := false
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			pendingSpace = b.Len() > 0 // no leading space
+			continue
+		}
+		// A pending space costs a rune too; count it so the cap is honoured.
+		cost := 1
+		if pendingSpace {
+			cost = 2
+		}
+		if n+cost > maxChatRunes {
+			break
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		b.WriteRune(r)
+		n += cost
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
 }
